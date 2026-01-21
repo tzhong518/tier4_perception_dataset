@@ -1,6 +1,6 @@
 import base64
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import json
 import os.path as osp
 from pathlib import Path
@@ -9,7 +9,13 @@ from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import pycocotools.mask as cocomask
+from PIL import Image, ImageDraw
 from tqdm import tqdm
+try:
+    from scipy.ndimage import binary_erosion, binary_dilation
+    _HAS_SCIPY = True
+except Exception:
+    _HAS_SCIPY = False
 
 from perception_dataset.constants import LABEL_PATH_ENUM
 from perception_dataset.deepen.deepen_to_t4_converter import DeepenToT4Converter
@@ -47,11 +53,13 @@ class FastLabel2dToT4Converter(DeepenToT4Converter):
             ignore_interpolate_label=False,
         )
         self._input_base = Path(input_base)
+        self._input_anno_base = Path(input_anno_base)
         self._output_base = Path(output_base)
-        self._t4dataset_name_to_merge: Dict[str, str] = dataset_corresponding
+        # Allow mapping to a single file or list of files per dataset
+        self._t4dataset_name_to_merge: Dict[str, Union[str, List[str]]] = dataset_corresponding
         self._camera2idx = description.get("camera_index")
         self._input_anno_files: List[Path] = []
-        for f in Path(input_anno_base).rglob("*.json"):
+        for f in self._input_anno_base.rglob("*.json"):
             self._input_anno_files.append(f)
         self._label_converter = LabelConverter(
             label_path=LABEL_PATH_ENUM.OBJECT_LABEL,
@@ -67,6 +75,7 @@ class FastLabel2dToT4Converter(DeepenToT4Converter):
             # Check if input directory exists
             input_dir = self._input_base / t4dataset_name
             input_annotation_dir = input_dir / "annotation"
+            is_dir_exist = False
             if not osp.exists(input_annotation_dir):
                 logger.warning(f"input_dir {input_dir} not exists.")
                 continue
@@ -108,11 +117,27 @@ class FastLabel2dToT4Converter(DeepenToT4Converter):
         """Load annotations from all JSON files in the input directory and return as a dictionary."""
         logger.info("Loading annotation JSON files")
         anno_dict = defaultdict(list)
+
+        # Prefer explicit mapping from config: dataset_name -> fastlabel filename
+        if t4_datasets is None and self._t4dataset_name_to_merge:
+            for dataset_name, filenames in self._t4dataset_name_to_merge.items():
+                filenames_list = (
+                    filenames if isinstance(filenames, (list, tuple)) else [filenames]
+                )
+                for filename in filenames_list:
+                    file_path = self._input_anno_base / filename
+                    if not file_path.exists():
+                        logger.warning(f"FastLabel file not found for {dataset_name}: {file_path}")
+                        continue
+                    with open(file_path) as f:
+                        anno_dict[dataset_name].extend(json.load(f))
+            return anno_dict
+
         if t4_datasets is None:
             for file in self._input_anno_files:
                 with open(file) as f:
                     anno_dict[file.name] = json.load(f)
-                    return anno_dict
+            return anno_dict
 
         pbar = tqdm(total=len(self._input_anno_files), desc="Loading annotation files")
         for file in self._input_anno_files:
@@ -144,7 +169,8 @@ class FastLabel2dToT4Converter(DeepenToT4Converter):
             visibility = "Not available"
             instance_id = ""
 
-            for att in a["attributes"]:
+            attributes = a.get("attributes") or []
+            for att in attributes:
                 if att["key"] == "id":
                     instance_id = att["value"]
                 if "occlusion_state" in att["key"]:
@@ -172,17 +198,38 @@ class FastLabel2dToT4Converter(DeepenToT4Converter):
                     }
                 )
             elif a["type"] == "segmentation":
+                try:
+                    rle_mask = _rle_from_points(a["points"], width, height)
+                    if rle_mask is None:
+                        continue
+                except Exception as exc:  # defensive: log and skip bad segmentation
+                    pts = a.get("points", None)
+                    try:
+                        shape_info = np.asarray(pts, dtype=object).shape if pts is not None else None
+                        sample_preview = (
+                            pts[0][:20] if isinstance(pts, list) and pts and isinstance(pts[0], list) else None
+                        )
+                    except Exception:
+                        shape_info = "unavailable"
+                        sample_preview = "unavailable"
+                    logger.error(
+                        f"Failed to encode segmentation for {dataset_name}/{filename}: {exc} "
+                        f"points_shape={shape_info} sample={sample_preview}"
+                    )
+                    continue
+
                 label_t4_dict.update(
                     {
-                        "two_d_segmentation": _rle_from_points(a["points"], width, height),
+                        "two_d_segmentation": rle_mask,
                         "sensor_id": self._camera2idx[camera],
                     }
                 )
-                if (
-                    self._label_converter.is_object_label(category_label)
-                    and category_label not in self._surface_categories
-                ):
-                    label_t4_dict["two_d_box"] = _convert_polygon_to_bbox(a["points"][0][0])
+                # Always provide a bbox derived from the mask; fallback to polygon if needed
+                bbox = _bbox_from_rle(rle_mask)
+                if not bbox:
+                    bbox = _safe_bbox_from_points(a["points"], width, height)
+                if bbox:
+                    label_t4_dict["two_d_box"] = bbox
             labels.append(label_t4_dict)
 
         return dataset_name, file_id, labels
@@ -253,23 +300,19 @@ class FastLabel2dToT4Converter(DeepenToT4Converter):
         """
         fl_annotations: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
 
-        with ProcessPoolExecutor() as executor:
-            futures = []
-            for filename, ann_list in sorted(annotations.items()):
-                dataset_name: str = Path(filename).stem
-                for ann in ann_list:
-                    futures.append(executor.submit(self._process_annotation, dataset_name, ann))
-
-                for future in tqdm(
-                    as_completed(futures),
-                    total=len(futures),
-                    desc=f"Processing {dataset_name} labels",
-                ):
-                    dataset_name, file_id, labels = future.result()
-                    if dataset_name not in fl_annotations:
-                        fl_annotations[dataset_name] = defaultdict(list)
-                    for label_t4_dict in labels:
-                        fl_annotations[dataset_name][file_id].append(label_t4_dict)
+        # Process sequentially for stability (avoid worker crashes)
+        for filename, ann_list in sorted(annotations.items()):
+            dataset_name: str = Path(filename).stem
+            for ann in tqdm(ann_list, desc=f"Processing {dataset_name} labels"):
+                try:
+                    dataset_name, file_id, labels = self._process_annotation(dataset_name, ann)
+                except Exception as exc:
+                    logger.error(f"Failed to process annotation for {dataset_name}: {exc}")
+                    continue
+                if dataset_name not in fl_annotations:
+                    fl_annotations[dataset_name] = defaultdict(list)
+                for label_t4_dict in labels:
+                    fl_annotations[dataset_name][file_id].append(label_t4_dict)
 
         return fl_annotations
 
@@ -299,22 +342,35 @@ def _rle_from_points(points: Points2DLike, width: int, height: int) -> Dict[str,
     Returns:
         Dict[str, Any]: RLE format mask.
     """
-    final_mask = np.zeros((height, width, 1), dtype=np.uint8)
+    # rasterize polygons with PIL to avoid degenerate masks
+    mask_img = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(mask_img)
 
     for polygon in points:
-        outer_polygon = polygon[0]  # outer points
+        if not polygon:
+            continue
+        # polygon may be flat coords or [outer, hole1, ...]
+        if isinstance(polygon[0], (list, tuple, np.ndarray)):
+            outer_coords = polygon[0]
+            hole_coords_list = polygon[1:]
+        else:
+            outer_coords = polygon
+            hole_coords_list = []
 
-        outer_rle = cocomask.frPyObjects([outer_polygon], height, width)
-        outer_mask = cocomask.decode(outer_rle)
-        combined_mask = outer_mask
-        for i in range(1, len(polygon)):
-            hollow_polygon = polygon[i]  # hollowed out points
-            hollow_rle = cocomask.frPyObjects([hollow_polygon], height, width)
-            hollow_mask = cocomask.decode(hollow_rle)
-            combined_mask = combined_mask - hollow_mask
-        final_mask = np.maximum(final_mask, combined_mask)
-    # encode RLE
-    rle = cocomask.encode(np.asfortranarray(np.squeeze(final_mask)))
+        if len(outer_coords) < 6:  # need at least 3 points
+            continue
+        draw.polygon(list(map(float, outer_coords)), outline=1, fill=1)
+        for hole in hole_coords_list:
+            if not hole or len(hole) < 6:
+                continue
+            draw.polygon(list(map(float, hole)), outline=0, fill=0)
+
+    final_mask = np.array(mask_img, dtype=np.uint8)
+    final_mask = _clean_mask(final_mask, min_area=1, iters=0)
+    if final_mask.sum() == 0:
+        return None
+
+    rle = cocomask.encode(np.asfortranarray(final_mask))
     rle["counts"] = base64.b64encode(rle["counts"]).decode("ascii")
     return rle
 
@@ -336,3 +392,69 @@ def _convert_polygon_to_bbox(polygon: List[int]) -> List[float]:
     ymin = min(y_coords)
     ymax = max(y_coords)
     return [xmin, ymin, xmax, ymax]
+
+
+def _safe_bbox_from_points(points: Points2DLike, width: int, height: int, min_side: int = 4) -> Optional[List[float]]:
+    """Derive a bbox covering all sub-polygons (outer and holes), clamped to bounds."""
+    if not points:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+
+    def _append_coords(poly: Union[List[float], dict]):
+        if not poly:
+            return
+        coords = poly[0] if isinstance(poly[0], (list, tuple, np.ndarray)) else poly
+        if len(coords) < 4:
+            return
+        xs.extend(coords[0::2])
+        ys.extend(coords[1::2])
+
+    for polygon in points:
+        _append_coords(polygon)
+
+    if not xs or not ys:
+        return None
+
+    xmin = max(0, min(xs))
+    xmax = min(width - 1, max(xs))
+    ymin = max(0, min(ys))
+    ymax = min(height - 1, max(ys))
+    if xmax - xmin < min_side:
+        xmax = min(width - 1, xmin + min_side)
+    if ymax - ymin < min_side:
+        ymax = min(height - 1, ymin + min_side)
+    return [float(xmin), float(ymin), float(xmax), float(ymax)]
+
+
+def _bbox_from_rle(rle: Dict[str, Any], min_side: int = 4) -> Optional[List[float]]:
+    """Decode RLE and compute bbox."""
+    try:
+        m = cocomask.decode(rle)
+        if m.ndim == 3:
+            m = m[..., 0]
+        ys, xs = np.nonzero(m)
+        if len(xs) == 0:
+            return None
+        xmin, xmax = xs.min(), xs.max()
+        ymin, ymax = ys.min(), ys.max()
+        if xmax - xmin < min_side:
+            xmax = xmin + min_side
+        if ymax - ymin < min_side:
+            ymax = ymin + min_side
+        return [float(xmin), float(ymin), float(xmax), float(ymax)]
+    except Exception:
+        return None
+
+
+def _clean_mask(mask: np.ndarray, min_area: int = 50, iters: int = 1) -> np.ndarray:
+    """Apply simple morphology and area filter to reduce noise."""
+    if mask is None or mask.size == 0:
+        return mask
+    m = (mask > 0).astype(np.uint8)
+    if _HAS_SCIPY and iters > 0:
+        m = binary_erosion(m, iterations=iters)
+        m = binary_dilation(m, iterations=iters)
+    if m.sum() < min_area:
+        return np.zeros_like(m)
+    return m

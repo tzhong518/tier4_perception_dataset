@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import numpy as np
 from t4_devkit import Tier4
 
@@ -15,6 +18,23 @@ def calculate_num_points(
     dataroot: str, lidar_sensor_channel: str, annotation_table: SampleAnnotationTable
 ):
     """Calcluate number of points in each box and overwrite the annotation table"""
+    # For 2D-only datasets, object_ann may contain null bbox; sanitize to avoid Tier4 load errors.
+    obj_ann_path = (
+        Path(dataroot) / "annotation" / "object_ann.json"
+    )
+    if obj_ann_path.exists():
+        try:
+            data = json.loads(obj_ann_path.read_text())
+            changed = False
+            for rec in data:
+                if rec.get("bbox") is None:
+                    rec["bbox"] = [0, 0, 0, 0]
+                    changed = True
+            if changed:
+                obj_ann_path.write_text(json.dumps(data, indent=4))
+        except Exception as exc:
+            logger.warning(f"Failed to sanitize object_ann.json: {exc}")
+
     t4_dataset = Tier4(data_root=dataroot, verbose=False)
     for sample in t4_dataset.sample:
         if lidar_sensor_channel not in sample.data:
